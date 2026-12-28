@@ -30,11 +30,12 @@ done
 cd "$APP_DIR"
 test -d .git || { echo "The production directory is not a Git repository" >&2; exit 2; }
 test -f .env || { echo "Production .env is missing" >&2; exit 2; }
-test -f "$BUSINESS_CONFIG_PATH" || { echo "Production business configuration is missing" >&2; exit 2; }
-
+# A watchdog cycle may already be repairing a service. Wait at most one
+# watchdog interval, then fail closed before touching the checkout or database.
 lock_path="/tmp/cleaningaios-deploy-$(id -u).lock"
 exec 9>"$lock_path"
-flock -n 9 || { echo "Another CleaningAIOS deployment is running" >&2; exit 3; }
+flock -w 120 9 || { echo "Could not acquire deployment/watchdog lock within 120s" >&2; exit 3; }
+test -f "$BUSINESS_CONFIG_PATH" || { echo "Production business configuration is missing" >&2; exit 2; }
 
 worker_replicas="$(sed -nE 's/^AGENT_WORKER_REPLICAS=([0-9]+)$/\1/p' .env | tail -n 1)"
 worker_replicas="${worker_replicas:-4}"

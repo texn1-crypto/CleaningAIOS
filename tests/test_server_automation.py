@@ -13,7 +13,8 @@ def test_server_shell_scripts_are_syntactically_valid() -> None:
         ROOT / "scripts" / "server_watchdog.sh",
         ROOT / "scripts" / "install_server_watchdog.sh",
     ]
-    subprocess.run(["bash", "-n", *map(str, scripts)], check=True)
+    for script in scripts:
+        subprocess.run(["bash", "-n", str(script)], check=True)
 
 
 def test_deploy_requires_ci_main_and_pinned_host_identity() -> None:
@@ -41,6 +42,39 @@ def test_watchdog_skips_during_an_active_deployment() -> None:
     assert 'lock_path="/tmp/cleaningaios-deploy-$(id -u).lock"' in watchdog
     assert "flock -n 9" in watchdog
     assert "watchdog_skipped=deployment_in_progress" in watchdog
+
+
+def test_deploy_waits_for_watchdog_and_fails_closed(tmp_path: Path) -> None:
+    deploy = (ROOT / "scripts" / "deploy_server.sh").read_text()
+    watchdog = (ROOT / "scripts" / "server_watchdog.sh").read_text()
+    shared = 'lock_path="/tmp/cleaningaios-deploy-$(id -u).lock"'
+    assert shared in deploy and shared in watchdog
+    lock_block = deploy[deploy.index(shared) + len(shared):deploy.index("worker_replicas=")]
+    assert deploy.index(shared) < deploy.index("git_safe status") < deploy.index("pg_dump")
+    assert len(lock_block.strip().splitlines()) == 3
+
+    # Execute just the acquisition and config check. Never invoke sudo, SSH or Docker.
+    def run(lock_status: int) -> subprocess.CompletedProcess[str]:
+        script = """
+        lock_path=./test.lock
+        BUSINESS_CONFIG_PATH=./business.env
+        lock_status=$1
+        flock() { echo "$*"; return "$lock_status"; }
+        """ + lock_block + '\necho acquired\n'
+        return subprocess.run(
+            ["bash", "-euc", script, "lock-test", str(lock_status)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=5,
+        )
+
+    failed = run(1)
+    assert failed.returncode == 3
+    assert failed.stdout.strip() == "-w 120 9"
+    assert "deployment/watchdog lock" in failed.stderr
+    assert run(0).returncode == 2  # config disappeared during the wait
+    (tmp_path / "business.env").touch()
+    success = run(0)
+    assert success.returncode == 0
+    assert success.stdout.splitlines() == ["-w 120 9", "acquired"]
 
 
 def test_deploy_is_exact_release_and_refuses_dirty_checkout() -> None:
