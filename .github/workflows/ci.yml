@@ -15,6 +15,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Still blocks the workflow and release, but advisory results cannot hide runtime regressions.
+  dependency-audit:
+    name: Python dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements-dev.txt
+      - name: Dependency vulnerability audit
+        run: pip-audit -r requirements.txt
+
   container-security:
     name: Container security gate
     runs-on: ubuntu-latest
@@ -74,9 +86,10 @@ jobs:
       - name: Agent behavior evals
         run: python scripts/run_agent_evals.py
       - name: Server automation syntax
-        run: bash -n scripts/deploy_server.sh scripts/server_watchdog.sh scripts/install_server_watchdog.sh
-      - name: Dependency vulnerability audit
-        run: pip-audit -r requirements.txt
+        run: |
+          for script in install.sh scripts/deploy_server.sh scripts/server_watchdog.sh scripts/install_server_watchdog.sh; do
+            bash -n "$script"
+          done
       - run: pytest --cov=app --cov-report=term-missing --junitxml=test-results.xml
       - name: Verify 100 quality criteria against executed regression results
         run: python scripts/check_quality_criteria.py --junit test-results.xml > quality-results.json
@@ -91,6 +104,7 @@ jobs:
       - run: python scripts/bootstrap_secrets.py .env
       - run: docker compose --env-file .env.example config
       - name: Compose production smoke test
+        id: smoke
         run: |
           docker compose up -d --build db web worker scheduler
           for attempt in {1..30}; do
@@ -107,8 +121,8 @@ jobs:
           test "$current_revision" = "$head_revision"
           docker compose run --rm migrate alembic check
       - name: Compose logs
-        if: always()
+        if: always() && steps.smoke.outcome != 'skipped'
         run: docker compose logs --no-color --tail=200
       - name: Compose cleanup
-        if: always()
+        if: always() && steps.smoke.outcome != 'skipped'
         run: docker compose down -v

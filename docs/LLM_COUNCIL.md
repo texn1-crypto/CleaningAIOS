@@ -58,6 +58,22 @@ capability names are normalized to inert labels and remain advisory.
 - Council votes cannot change an approval requirement, authorize an action or mark a
   task complete.
 
+## Checking OpenAI availability
+
+The integrations page reports configuration only. For a request that actually
+ran, inspect its `llm_analysis.members` entry for `openai_responses` in the
+manager-only agent run history. The surrounding task may succeed through local
+rules or another provider. A successful response from OpenAI is recorded as
+`status=succeeded` for that member. In single-provider routing, a successful
+fallback can also include `provider_failures.openai_responses`.
+
+When present, `error_code` reports a bounded reason. Only
+`credit_balance_exhausted` specifically indicates depleted prepaid credits.
+The configured spend limits, usage limits and rate limits have separate codes.
+A bare `http_429` or `insufficient_quota` is inconclusive. The adapter omits
+response text and request URLs from these failure reports. A timeout does not
+confirm a billing problem. No request is made just to display these statuses.
+
 ## Configuration
 
 ```text

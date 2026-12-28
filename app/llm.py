@@ -796,6 +796,13 @@ def _synthesize_request_council(
                 else None
             ),
             "prompt": row.get("prompt"),
+            **(
+                {"error_code": row["error_code"]}
+                if row.get("provider") == "openai_responses"
+                and row.get("status") == "unavailable"
+                and row.get("error_code")
+                else {}
+            ),
         }
         for row in member_results
     ]
@@ -958,6 +965,43 @@ def _clean_public_lead_research(review: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_OPENAI_LIMIT_CODES = frozenset({
+    "api_key_spend_limit_exceeded",
+    "credit_balance_exhausted",
+    "insufficient_quota",
+    "organization_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "rate_limit_exceeded",
+})
+
+
+def _openai_failure(exc: Exception) -> dict[str, str]:
+    """Expose a bounded reason only. HTTP 429 by itself is not a billing diagnosis."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = exc.response
+        reason = f"http_{response.status_code}"
+        if 400 <= response.status_code < 500:
+            try:
+                payload = response.json() if len(response.content) <= 65536 else None
+            except (ValueError, RecursionError, httpx.ResponseNotRead):
+                payload = None
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(error, dict):
+                code = error.get("code")
+                if isinstance(code, str) and code in _OPENAI_LIMIT_CODES:
+                    reason = code
+                elif code is None and error.get("type") == "insufficient_quota":
+                    reason = "insufficient_quota"
+    elif isinstance(exc, httpx.TimeoutException):
+        reason = "timeout"
+    elif isinstance(exc, httpx.HTTPError):
+        reason = "transport_error"
+    else:
+        reason = "invalid_response_or_configuration"
+    return {"error_code": reason, "error": f"{type(exc).__name__}: {reason}"}
+
+
 class OpenAIResponsesAdvisor:
     """Advisory-only Responses API adapter; it has no application tools or credentials."""
 
@@ -1013,6 +1057,8 @@ class OpenAIResponsesAdvisor:
                 response = client.post(_validate_endpoint(settings.llm_base_url), json=payload)
                 response.raise_for_status()
                 body = response.json()
+            if not isinstance(body, dict):
+                raise ValueError("Invalid LLM response")
             if body.get("status") == "incomplete":
                 raise ValueError("LLM response was incomplete")
             clean = _clean_business_review(json.loads(_response_text(body)))
@@ -1032,7 +1078,7 @@ class OpenAIResponsesAdvisor:
                     "status": "unavailable",
                     "provider": self.provider,
                     "model": settings.llm_model,
-                    "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+                    **_openai_failure(exc),
                     "recommendations": [],
                 },
                 prompt,
@@ -1071,6 +1117,8 @@ class OpenAIResponsesAdvisor:
                 response = client.post(_validate_endpoint(settings.llm_base_url), json=payload)
                 response.raise_for_status()
                 body = response.json()
+            if not isinstance(body, dict):
+                raise ValueError("Invalid LLM response")
             if body.get("status") == "incomplete":
                 raise ValueError("LLM response was incomplete")
             clean = _clean_request_analysis(json.loads(_response_text(body)))
@@ -1090,7 +1138,7 @@ class OpenAIResponsesAdvisor:
                     "status": "unavailable",
                     "provider": self.provider,
                     "model": settings.llm_model,
-                    "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+                    **_openai_failure(exc),
                 },
                 prompt,
             )
@@ -1703,12 +1751,17 @@ class LLMAdvisor:
 
     def _run(self, operation: str, *args: Any) -> dict[str, Any]:
         attempted: list[str] = []
+        failures: dict[str, str] = {}
         last_result: dict[str, Any] | None = None
         for provider in self._order(operation):
             if provider.configuration_status() != "configured":
                 continue
             attempted.append(provider.provider)
             result = getattr(provider, operation)(*args)
+            if provider is self.openai and result.get("status") == "unavailable" and result.get("error_code"):
+                failures[provider.provider] = result["error_code"]
+            if failures:
+                result = {**result, "provider_failures": dict(failures)}
             last_result = result
             if result.get("status") == "succeeded":
                 return {**result, "attempted_providers": attempted}
@@ -1775,6 +1828,8 @@ class LLMAdvisor:
                 fallback_members,
                 required_members=1,
             )
+            if result.get("provider_failures"):
+                synthesis["provider_failures"] = result["provider_failures"]
             return {
                 **synthesis,
                 "attempted_providers": result.get("attempted_providers", []),
