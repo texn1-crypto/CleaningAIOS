@@ -58,7 +58,10 @@ restart only the active server scheduler; existing records/PDFs are retained.
   The budget covers two robots files, three catalogs and up to sixteen detail pages.
   Robots policies are separate per origin and include the query path for Roseltorg.
   Redirects, access challenges, 401/403/429 and unreadable layouts are unavailable,
-  never simulated successful searches. If all catalogs fail, the Task is blocked
+  never simulated successful searches. DNS resolution and private-address validation
+  failures are recorded as `source_address_rejected` for that source, without exposing
+  raw transport details or bypassing the address guard. Other allowed sources can
+  still return a partial result. If all catalogs fail, the Task is blocked
   without a fabricated empty report. One available catalog permits a partial PDF.
 - Unknown/expired deadlines and explicit supplies-only titles are excluded. A
   catalog's region can be the buyer's address, not the place of work. Explicit

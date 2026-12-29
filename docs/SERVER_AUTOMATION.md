@@ -23,6 +23,11 @@ container without fetching code. Docker's `restart: unless-stopped` policy cover
 process exits and host restarts. GitHub Actions is the only automatic code-release
 path.
 
+Deployment waits up to 120 seconds for the shared lock, one scheduled watchdog
+interval. If the lock cannot be acquired, deployment exits with code 3 before
+changing the checkout or database. The watchdog never waits for a deployment.
+It skips that cycle. A lock conflict alone does not identify the lock holder.
+
 `AGENT_WORKER_REPLICAS` controls horizontal Task consumers. The deployment and
 watchdog scripts accept `1..60`, verify the exact running replica count and preserve
 the same PostgreSQL `FOR UPDATE SKIP LOCKED` queue semantics. Start with the default
