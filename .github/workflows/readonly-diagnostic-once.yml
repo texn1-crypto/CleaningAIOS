@@ -1,0 +1,122 @@
+name: One-time readonly server diagnostics
+on:
+  push:
+    branches: [codex/diagnostics-20261229-once]
+    paths: [.github/workflows/readonly-diagnostic-once.yml]
+permissions: {}
+concurrency:
+  group: cleaningaios-readonly-diagnostic-once
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.event.created == true && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Pinned SSH read-only inventory
+        shell: bash
+        env:
+          PRODUCTION_SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          PRODUCTION_SSH_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          PRODUCTION_SSH_PORT: ${{ vars.PRODUCTION_SSH_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          for name in PRODUCTION_SSH_HOST PRODUCTION_SSH_USER PRODUCTION_SSH_KEY PRODUCTION_SSH_KNOWN_HOSTS; do
+            test -n "${!name:-}" || { echo "DIAGNOSTIC_BLOCKED=missing_required_connection_setting"; exit 2; }
+          done
+          test "$PRODUCTION_SSH_HOST" = "72.56.123.13" || { echo "DIAGNOSTIC_BLOCKED=configured_host_differs_from_authorized_target"; exit 2; }
+          [[ "$PRODUCTION_SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || exit 2
+          [[ "$PRODUCTION_SSH_PORT" =~ ^[0-9]{1,5}$ ]] || exit 2
+          temporary="$(mktemp -d "$RUNNER_TEMP/cleaningaios-readonly.XXXXXX")"
+          trap 'rm -rf -- "$temporary"' EXIT
+          printf '%s\n' "$PRODUCTION_SSH_KEY" > "$temporary/key"
+          printf '%s\n' "$PRODUCTION_SSH_KNOWN_HOSTS" > "$temporary/known_hosts"
+          chmod 600 "$temporary/key" "$temporary/known_hosts"
+          set +e
+          timeout 90 ssh -F /dev/null -i "$temporary/key" -p "$PRODUCTION_SSH_PORT" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$temporary/known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ConnectTimeout=10 -o ConnectionAttempts=1 -o ForwardAgent=no -o ClearAllForwardings=yes -T "$PRODUCTION_SSH_USER@$PRODUCTION_SSH_HOST" 'python3 -' > "$temporary/result" 2> "$temporary/error" <<'READ_ONLY_PROBE'
+          import datetime, http.client, json, pathlib, re, socket, ssl, subprocess
+          result = {"checked_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "expected_host": socket.gethostname() == "ams-1-vm-3oaw"}
+          if not result["expected_host"]:
+              print(json.dumps(result)); raise SystemExit(2)
+          def command(args):
+              try:
+                  p = subprocess.run(args, capture_output=True, text=True, timeout=12)
+                  return p.returncode, p.stdout
+              except (OSError, subprocess.TimeoutExpired):
+                  return -1, ""
+          code, out = command(["docker", "ps", "-a", "--format", "{{json .}}"])
+          result["containers_exit"] = code
+          if code == 0:
+              result["containers"] = [{k: r.get(k) for k in ("ID", "Names", "State", "Status")} for r in (json.loads(line) for line in out.splitlines() if line.strip())][:100]
+          code, out = command(["docker", "volume", "ls", "--format", "{{.Name}}"])
+          result["volumes_exit"] = code
+          if code == 0:
+              result["volume_names"] = out.splitlines()[:100]
+          result["backups"] = {}
+          for directory in ("/root/cleaningaios-backups", "/opt/cleaningaios-backups", "/root/CleaningAIOS/backups"):
+              try:
+                  rows = []
+                  for path in sorted(pathlib.Path(directory).iterdir()):
+                      if path.is_symlink() or not path.is_file() or not path.name.endswith((".dump", ".dump.tmp", ".sql", ".sql.gz")):
+                          continue
+                      rows.append({"name": path.name, "modified_utc": datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc).isoformat()})
+                      if len(rows) >= 50: break
+                  result["backups"][directory] = rows
+              except OSError as exc:
+                  result["backups"][directory] = {"error": type(exc).__name__}
+          path = pathlib.Path("/root/CleaningAIOS/.env")
+          try:
+              result["env_exists"] = path.is_file()
+              if result["env_exists"]:
+                  text = path.read_text()
+                  result["variables_present"] = {key: bool(re.search(r"(?m)^[ \t]*(?:export[ \t]+)?" + key + r"[ \t]*=", text)) for key in ("POSTGRES_PASSWORD", "DATABASE_URL", "TELEGRAM_BOT_TOKEN", "OWNER_TELEGRAM_ID")}
+          except (OSError, UnicodeError) as exc:
+              result["env_check_error"] = type(exc).__name__
+          try:
+              socket.getaddrinfo("api.telegram.org", 443, type=socket.SOCK_STREAM)
+              result["telegram_dns"] = "resolved"
+          except OSError as exc:
+              result["telegram_dns"] = type(exc).__name__
+          connection = None
+          try:
+              connection = http.client.HTTPSConnection("api.telegram.org", timeout=6, context=ssl.create_default_context())
+              connection.request("HEAD", "/")
+              result["telegram_http_status"] = connection.getresponse().status
+              result["telegram_tls"] = "certificate_verified"
+          except (OSError, http.client.HTTPException) as exc:
+              result["telegram_network_error"] = type(exc).__name__
+          finally:
+              if connection: connection.close()
+          print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+          READ_ONLY_PROBE
+          code=$?
+          set -e
+          if test -s "$temporary/result"; then
+            python3 - "$temporary/result" <<'SAFE_OUTPUT'
+          import json, pathlib, sys
+          try:
+              data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+              allowed = {"checked_at_utc", "expected_host", "containers_exit", "containers", "volumes_exit", "volume_names", "backups", "env_exists", "variables_present", "env_check_error", "telegram_dns", "telegram_http_status", "telegram_tls", "telegram_network_error"}
+              if not isinstance(data, dict) or not set(data).issubset(allowed):
+                  raise ValueError()
+              print("DIAGNOSTIC_RESULT=" + json.dumps(data, ensure_ascii=True, sort_keys=True))
+          except (OSError, ValueError):
+              print("DIAGNOSTIC_BLOCKED=unexpected_remote_output_suppressed")
+          SAFE_OUTPUT
+          fi
+          if test "$code" -ne 0; then
+            if grep -qi 'Host key verification failed\|REMOTE HOST IDENTIFICATION HAS CHANGED' "$temporary/error"; then
+              echo "DIAGNOSTIC_BLOCKED=pinned_host_key_verification_failed"
+            elif grep -qi 'Permission denied' "$temporary/error"; then
+              echo "DIAGNOSTIC_BLOCKED=ssh_authentication_denied"
+            else
+              echo "DIAGNOSTIC_BLOCKED=ssh_or_readonly_probe_failed"
+            fi
+          fi
+          exit "$code"
+          
