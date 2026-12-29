@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -349,6 +350,14 @@ class CatalogReader:
         return self._get(url)
 
 
+def _source_error(exc: Exception) -> str:
+    # The DNS-pinning transport also rejects unresolved/private addresses via
+    # HTTPException. Keep the guard closed and omit raw validation details.
+    if isinstance(exc, HTTPException):
+        return "source_address_rejected"
+    return str(exc)[:80] if isinstance(exc, ValueError) else type(exc).__name__
+
+
 def discover_tenders(keywords: list[str], now: datetime) -> dict[str, Any]:
     receipts: list[dict[str, Any]] = []
     found: dict[str, dict[str, Any]] = {}
@@ -373,8 +382,8 @@ def discover_tenders(keywords: list[str], now: datetime) -> dict[str, Any]:
                         excluded["explicit_outside_region_in_title"] += 1
                     else:
                         found.setdefault(row["identity"], row)
-            except (httpx.HTTPError, ValueError) as exc:
-                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            except (httpx.HTTPError, HTTPException, ValueError) as exc:
+                reason = _source_error(exc)
                 receipts.append({"url": url, "status": "unavailable", "reason": reason[:80]})
         selected: list[dict[str, Any]] = []
         for row in sorted(found.values(), key=lambda r: r["deadline_at"] or "9999")[:16]:
@@ -402,14 +411,14 @@ def discover_tenders(keywords: list[str], now: datetime) -> dict[str, Any]:
                     continue
                 else:
                     row["region_evidence"] = "needs_verification"
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, HTTPException, ValueError) as exc:
                 if roseltorg:
                     # An unverified catalog time is not a usable future deadline.
                     excluded["detail_not_verified"] += 1
                     continue
                 row["delivery_address"] = ""
                 row["region_evidence"] = "needs_verification"
-                row["detail_error"] = str(exc)[:80] if isinstance(exc, ValueError) else type(exc).__name__
+                row["detail_error"] = _source_error(exc)
             row["catalog_sha256"] = next(x["sha256"] for x in receipts if x["url"] == row["source_url"] and x["status"] == "fetched")
             selected.append(row)
     return {"items": sorted(selected, key=lambda r: (r["deadline_at"], r["identity"])), "sources": receipts, "excluded": dict(excluded), "partial": True,

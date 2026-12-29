@@ -434,3 +434,66 @@ def test_combined_sources_persist_once_include_pdf_and_version_search_windows(fa
         row = db.get(BusinessRecord, next(i for i in first["record_ids"] if db.get(BusinessRecord, i).external_id.startswith("roseltorg:")))
         assert row.data["source_kind"] == "public_etp_page"
         assert row.data["qualification_status"] == "NEEDS_VERIFICATION" and row.data["submission_authorized"] is False
+
+
+@pytest.mark.parametrize("failure", ["dns", "private_address"])
+def test_source_address_failure_is_unavailable_without_transport(factory, monkeypatch, failure):
+    import socket
+    from app import integrations
+
+    def addresses(*args, **kwargs):
+        if failure == "dns":
+            raise socket.gaierror("synthetic DNS failure")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    monkeypatch.setattr(integrations.socket, "getaddrinfo", addresses)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *a: pytest.fail("rejected address reached network"))
+    with factory() as db:
+        result = search.run_tender_search(db, {"keywords": ["уборка"], "notify_owner": False}, now=NOW)
+        assert result["status"] == "unavailable"
+        assert len(result["sources"]) == 3
+        assert all(row["status"] == "unavailable" for row in result["sources"])
+        assert all(row["reason"] == "source_address_rejected" for row in result["sources"])
+        assert db.scalar(select(func.count(BusinessRecord.id))) == 0
+        assert db.scalar(select(func.count(OwnerNotification.id))) == 0
+
+
+def test_source_dns_failure_preserves_other_catalog(monkeypatch):
+    import socket
+    from app import integrations
+
+    def addresses(*args, **kwargs):
+        raise socket.gaierror("synthetic DNS failure")
+
+    def read(self, url):
+        if url.startswith(search.ORIGIN):
+            integrations._public_addresses("www.b2b-center.ru", 443)
+        return ros_card() if url == search.ROSELTORG_CATALOG else ros_detail()
+
+    monkeypatch.setattr(integrations.socket, "getaddrinfo", addresses)
+    monkeypatch.setattr(search.CatalogReader, "read", read)
+    result = search.discover_tenders(["уборка"], NOW)
+    assert len(result["items"]) == 1
+    assert result["items"][0]["identity"].startswith("roseltorg:")
+    assert [row["status"] for row in result["sources"]] == ["unavailable", "unavailable", "fetched"]
+    assert result["partial"] is True
+
+
+def test_detail_address_rejection_preserves_uncertainty_and_redacts_error(monkeypatch):
+    import json
+    from fastapi import HTTPException
+
+    def read(self, url):
+        if url in search.CATALOGS:
+            return card()
+        if url == search.ROSELTORG_CATALOG:
+            return ros_card()
+        raise HTTPException(422, "PRIVATE synthetic transport detail")
+
+    monkeypatch.setattr(search.CatalogReader, "read", read)
+    result = search.discover_tenders(["уборка"], NOW)
+    assert len(result["items"]) == 1
+    assert result["items"][0]["region_evidence"] == "needs_verification"
+    assert result["items"][0]["detail_error"] == "source_address_rejected"
+    assert result["excluded"]["detail_not_verified"] == 1
+    assert "PRIVATE" not in json.dumps(result)
